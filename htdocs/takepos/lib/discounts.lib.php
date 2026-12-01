@@ -36,3 +36,45 @@ function takepos_is_manual_discount_below_base($currentRemise, $baseRemise)
 {
 	return (float) $currentRemise < (float) $baseRemise;
 }
+
+/**
+ * Asigna a cada producto una de sus categorías sin repetir categoría, cubriendo
+ * el mayor número de categorías posible (emparejamiento por caminos de aumento).
+ * Los productos se procesan en el orden recibido: un producto que ya tiene
+ * categoría nunca la pierde por uno posterior (a lo más se cambia a otra de las
+ * suyas), así que si dos compiten por la última categoría libre gana el primero.
+ *
+ * @param array $productCats id de producto => lista de categorías del producto
+ * @return array             id de producto => categoría asignada (solo los que obtuvieron una)
+ */
+function takepos_assign_distinct_categories($productCats)
+{
+	$owner = array(); // categoría => id de producto
+	foreach (array_keys($productCats) as $pid) {
+		$visited = array();
+		takepos_assign_category_path($pid, $productCats, $owner, $visited);
+	}
+	return array_flip($owner);
+}
+
+/**
+ * Busca una categoría libre para $pid, moviendo de categoría a otros productos si hace falta.
+ *
+ * @param int|string $pid
+ * @param array      $productCats
+ * @param array      $owner       categoría => id de producto (se modifica)
+ * @param array      $visited     categorías ya revisadas en esta búsqueda (se modifica)
+ * @return bool
+ */
+function takepos_assign_category_path($pid, $productCats, &$owner, &$visited)
+{
+	foreach ($productCats[$pid] as $cat) {
+		if (isset($visited[$cat])) continue;
+		$visited[$cat] = true;
+		if (!isset($owner[$cat]) || takepos_assign_category_path($owner[$cat], $productCats, $owner, $visited)) {
+			$owner[$cat] = $pid;
+			return true;
+		}
+	}
+	return false;
+}

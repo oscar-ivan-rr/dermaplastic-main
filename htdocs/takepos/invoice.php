@@ -922,22 +922,37 @@ if ($action == "updateprice")
 // =====================================================================
 
 // =====================================================================
-// Promo HIDRATACIÓN + SOLARES por pares:
-// Cada pieza HIDRATACIÓN se empareja con una pieza SOLARES y ambas llevan 20%.
-// Se emparejan primero las piezas más caras de cada categoría. Si una línea
-// tiene más piezas que pares, se separa en una línea con promo y otra sin promo.
+// Promo DICIEMBRE por categorías diferentes:
+// Vigente del 30 de noviembre al 6 de diciembre y del 22 al 31 de diciembre de 2026 (hora de CDMX).
+// 2 categorías diferentes = 15%, 3 = 20%, 4 o más = 25%.
+// Solo 1 pieza por categoría lleva la promo (la más cara); las demás piezas de
+// esa categoría se quedan con su descuento base. Si la pieza con promo está en
+// una línea de varias piezas, se separa en una línea de 1 pieza con promo y otra
+// con el resto sin promo.
+// Cuentan las categorías de uso de $PROMO_DIC_CATS, no las marcas ni las
+// etiquetas internas (COSTO, DESCONTINUADO, 15%, ...). Un producto que está en
+// varias de ellas ocupa solo una (la que deje más categorías cubiertas) y varias
+// piezas del mismo producto cuentan una sola vez.
 // Se recalcula en cada petición (idempotente).
 // =====================================================================
-$PROMO_HS_PCT = 20;
-$PROMO_HS_CATS = array('HIDRATACIÓN', 'SOLARES');
+$PROMO_DIC_RANGES = array(array('2026-11-30', '2026-12-06'), array('2026-12-22', '2026-12-31')); // fechas inclusivas
+$PROMO_DIC_TIERS = array(4 => 25, 3 => 20, 2 => 15); // categorías mínimas => %, de mayor a menor
+$PROMO_DIC_CATS = array('ACNE', 'ANTI EDAD', 'CAPILAR', 'CICATRIZANTE', 'CORPORAL', 'MAQUILLAJES', 'DESPIGMENTANTE', 'HIDRATACIÓN', 'LIMPIEZA', 'MEDICAMENTO', 'SOLARES', 'PEDIATRICOS', 'CUIDADO PERSONAL', 'ROPA SOLAR');
 
-if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $PROMO_HS_PCT > 0) {
+$promoDicToday = (new DateTime('now', new DateTimeZone('America/Mexico_City')))->format('Y-m-d');
+$promoDicActive = false;
+foreach ($PROMO_DIC_RANGES as $range) {
+	if ($promoDicToday >= $range[0] && $promoDicToday <= $range[1]) $promoDicActive = true;
+}
+
+if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $promoDicActive) {
 	include_once DOL_DOCUMENT_ROOT.'/categories/class/categorie.class.php';
 	include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
 
-	// Las categorías se buscan por nombre (la intercalación ignora mayúsculas y acentos) para no depender del ID de cada base
-	$promoCatIds = array(); // rowid de categoría => índice en $PROMO_HS_CATS
-	foreach ($PROMO_HS_CATS as $idx => $catLabel) {
+	// Las categorías se buscan por nombre (la intercalación ignora mayúsculas y acentos) para no depender del ID de cada base.
+	// Si un nombre existe dos veces (p. ej. LIMPIEZA) cuenta como una sola categoría.
+	$promoCatIds = array(); // rowid de categoría => índice en $PROMO_DIC_CATS
+	foreach ($PROMO_DIC_CATS as $idx => $catLabel) {
 		$sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."categorie";
 		$sql .= " WHERE type = 0 AND entity IN (".getEntity('category').") AND label = '".$db->escape($catLabel)."'";
 		$resql = $db->query($sql);
@@ -946,51 +961,58 @@ if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $PROMO_HS_PCT >
 		}
 	}
 
-	if (count(array_unique($promoCatIds)) == count($PROMO_HS_CATS)) {
+	if (!empty($promoCatIds)) {
 		$customerRemise = (is_object($soc) && !empty($soc->remise_percent)) ? (float) $soc->remise_percent : 0;
 		// El código de promoción se suma encima del descuento de la línea, hay que conservarlo al recalcular
 		$promoCodeDiscount = !empty($_SESSION['takepos_promo_discount']) ? (float) $_SESSION['takepos_promo_discount'] : 0;
 
-		$promoByCat = array_fill(0, count($PROMO_HS_CATS), array());
+		$promoEntries = array();
+		$promoProductCats = array(); // fk_product => índices de categoría de la promo
 		foreach ($invoice->lines as $line) {
 			if (empty($line->fk_product) || $line->qty <= 0) continue;
-			$c = new Categorie($db);
-			$prodCatIds = $c->containing($line->fk_product, Categorie::TYPE_PRODUCT, 'id');
-			if (!is_array($prodCatIds)) continue;
-			$lineCats = array_intersect_key($promoCatIds, array_flip($prodCatIds));
-			if (empty($lineCats)) continue;
+			if (!isset($promoProductCats[$line->fk_product])) {
+				$c = new Categorie($db);
+				$prodCatIds = $c->containing($line->fk_product, Categorie::TYPE_PRODUCT, 'id');
+				$promoProductCats[$line->fk_product] = is_array($prodCatIds) ? array_values(array_unique(array_intersect_key($promoCatIds, array_flip($prodCatIds)))) : array();
+			}
+			if (empty($promoProductCats[$line->fk_product])) continue;
 
 			$prod = new Product($db);
 			$prod->fetch($line->fk_product);
 			$base = min(100, takepos_product_base_discount($prod, $customerRemise) + $promoCodeDiscount);
 
-			// Las líneas con descuento manual cuentan para formar pares pero su descuento se respeta tal cual
+			// Las líneas con descuento manual cuentan para las categorías pero su descuento se respeta tal cual
 			// (cambiado a mano en el PTV, o puesto por debajo del base, incluido 0%)
 			$manual = !empty($_SESSION['takepos_manual_discount_lines'][$placeid][$line->id])
 				|| takepos_is_manual_discount_below_base($line->remise_percent, $base);
 
-			// Un producto en ambas categorías cuenta solo en la primera
-			$promoByCat[min($lineCats)][] = array('line' => $line, 'base' => $base, 'manual' => $manual, 'promoQty' => 0);
+			$promoEntries[] = array('line' => $line, 'base' => $base, 'manual' => $manual);
 		}
 
-		// Número de pares y reparto de las piezas con promo, de la más cara a la más barata
-		$pairs = null;
-		foreach ($promoByCat as $idx => $entries) {
-			$catQty = 0;
-			foreach ($entries as $entry) $catQty += (int) $entry['line']->qty;
-			$pairs = ($pairs === null) ? $catQty : min($pairs, $catQty);
+		// De la pieza más cara a la más barata; a igual precio, la línea más antigua
+		usort($promoEntries, function ($a, $b) {
+			if ($a['line']->subprice != $b['line']->subprice) return ($a['line']->subprice < $b['line']->subprice) ? 1 : -1;
+			return $a['line']->id - $b['line']->id;
+		});
+
+		// Cada producto participa con su línea más cara; las demás líneas del mismo producto no llevan promo
+		$promoLineByProduct = array(); // fk_product => id de línea que puede llevar la promo
+		$candidateCats = array();      // fk_product => categorías, en orden de precio
+		foreach ($promoEntries as $entry) {
+			$pid = $entry['line']->fk_product;
+			if (isset($promoLineByProduct[$pid])) continue;
+			$promoLineByProduct[$pid] = $entry['line']->id;
+			$candidateCats[$pid] = $promoProductCats[$pid];
 		}
-		$promoEntries = array();
-		foreach ($promoByCat as $idx => $entries) {
-			usort($entries, function ($a, $b) {
-				if ($a['line']->subprice != $b['line']->subprice) return ($a['line']->subprice < $b['line']->subprice) ? 1 : -1;
-				return $a['line']->id - $b['line']->id;
-			});
-			$remaining = $pairs;
-			foreach ($entries as $entry) {
-				$entry['promoQty'] = min((int) $entry['line']->qty, $remaining);
-				$remaining -= $entry['promoQty'];
-				$promoEntries[] = $entry;
+
+		// Una categoría por producto, cubriendo el mayor número de categorías y prefiriendo los productos más caros
+		$assignedCats = takepos_assign_distinct_categories($candidateCats);
+
+		$promoDicPct = 0;
+		foreach ($PROMO_DIC_TIERS as $minCats => $pct) {
+			if (count($assignedCats) >= $minCats) {
+				$promoDicPct = $pct;
+				break;
 			}
 		}
 
@@ -998,90 +1020,20 @@ if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $PROMO_HS_PCT >
 		foreach ($promoEntries as $entry) {
 			if ($entry['manual']) continue;
 			$line = $entry['line'];
+			$getsPromo = ($promoDicPct > 0 && isset($assignedCats[$line->fk_product]) && $promoLineByProduct[$line->fk_product] == $line->id);
 			// No reducir un descuento base ya mayor que la promo
-			$promoTarget = min(100, max($entry['base'], $PROMO_HS_PCT + $promoCodeDiscount));
+			$promoTarget = min(100, max($entry['base'], $promoDicPct + $promoCodeDiscount));
 
-			if ($entry['promoQty'] > 0 && $entry['promoQty'] < $line->qty) {
-				// Separar: las piezas emparejadas se quedan con la promo y el resto pasa a una línea nueva sin promo
-				$restQty = $line->qty - $entry['promoQty'];
-				$invoice->updateline($line->id, $line->desc, $line->subprice, $entry['promoQty'], $promoTarget, $line->date_start, $line->date_end, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, 'HT', $line->info_bits, $line->product_type, $line->fk_parent_line, 0, $line->fk_fournprice, $line->pa_ht, $line->label, $line->special_code, $line->array_options, $line->situation_percent, $line->fk_unit);
+			if ($getsPromo && $line->qty > 1) {
+				// Separar: 1 pieza se queda con la promo y el resto pasa a una línea nueva sin promo
+				$restQty = $line->qty - 1;
+				$invoice->updateline($line->id, $line->desc, $line->subprice, 1, $promoTarget, $line->date_start, $line->date_end, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, 'HT', $line->info_bits, $line->product_type, $line->fk_parent_line, 0, $line->fk_fournprice, $line->pa_ht, $line->label, $line->special_code, $line->array_options, $line->situation_percent, $line->fk_unit);
 				$invoice->addline($line->desc, $line->subprice, $restQty, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, $line->fk_product, $entry['base'], $line->date_start, $line->date_end, 0, $line->info_bits, '', 'HT', 0, $line->product_type, -1, $line->special_code, '', 0, $line->fk_parent_line, $line->fk_fournprice, $line->pa_ht, $line->label, $line->array_options, $line->situation_percent, 0, $line->fk_unit);
 				$changed = true;
 				continue;
 			}
 
-			$target = ($entry['promoQty'] > 0) ? $promoTarget : $entry['base'];
-			if ((float) $line->remise_percent == (float) $target) continue;
-			$invoice->updateline($line->id, $line->desc, $line->subprice, $line->qty, $target, $line->date_start, $line->date_end, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, 'HT', $line->info_bits, $line->product_type, $line->fk_parent_line, 0, $line->fk_fournprice, $line->pa_ht, $line->label, $line->special_code, $line->array_options, $line->situation_percent, $line->fk_unit);
-			$changed = true;
-		}
-		if ($changed) $invoice->fetch($placeid);
-	}
-}
-
-// =====================================================================
-// Promo CAPILAR por cantidad:
-// 2 piezas CAPILAR = 15%, 3 = 20%, 4 o más = 25%.
-// El % aplica a todas las líneas CAPILAR. Se cuenta la qty total.
-// Se recalcula en cada petición (idempotente).
-// =====================================================================
-$PROMO_CAPILAR_CAT = 'CAPILAR';
-$PROMO_CAPILAR_TIERS = array(4 => 25, 3 => 20, 2 => 15); // piezas mínimas => %, de mayor a menor
-
-if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && !empty($PROMO_CAPILAR_TIERS)) {
-	include_once DOL_DOCUMENT_ROOT.'/categories/class/categorie.class.php';
-	include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
-
-	// La categoría se busca por nombre para no depender del ID de cada base
-	$capilarCatIds = array();
-	$sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."categorie";
-	$sql .= " WHERE type = 0 AND entity IN (".getEntity('category').") AND label = '".$db->escape($PROMO_CAPILAR_CAT)."'";
-	$resql = $db->query($sql);
-	if ($resql) {
-		while ($obj = $db->fetch_object($resql)) $capilarCatIds[] = (int) $obj->rowid;
-	}
-
-	if (!empty($capilarCatIds)) {
-		$customerRemise = (is_object($soc) && !empty($soc->remise_percent)) ? (float) $soc->remise_percent : 0;
-		$promoCodeDiscount = !empty($_SESSION['takepos_promo_discount']) ? (float) $_SESSION['takepos_promo_discount'] : 0;
-		// Productos que también están en la promo HIDRATACIÓN + SOLARES se quedan con esa promo
-		$hsCatIds = !empty($promoCatIds) ? array_keys($promoCatIds) : array();
-
-		$capilarEntries = array();
-		$capilarQty = 0;
-		foreach ($invoice->lines as $line) {
-			if (empty($line->fk_product) || $line->qty <= 0) continue;
-			$c = new Categorie($db);
-			$prodCatIds = $c->containing($line->fk_product, Categorie::TYPE_PRODUCT, 'id');
-			if (!is_array($prodCatIds) || !array_intersect($capilarCatIds, $prodCatIds)) continue;
-			if (array_intersect($hsCatIds, $prodCatIds)) continue;
-
-			$prod = new Product($db);
-			$prod->fetch($line->fk_product);
-			$base = min(100, takepos_product_base_discount($prod, $customerRemise) + $promoCodeDiscount);
-
-			// Las líneas con descuento manual cuentan para la cantidad pero su descuento se respeta tal cual
-			$manual = !empty($_SESSION['takepos_manual_discount_lines'][$placeid][$line->id])
-				|| takepos_is_manual_discount_below_base($line->remise_percent, $base);
-
-			$capilarEntries[] = array('line' => $line, 'base' => $base, 'manual' => $manual);
-			$capilarQty += (int) $line->qty;
-		}
-
-		$capilarPct = 0;
-		foreach ($PROMO_CAPILAR_TIERS as $minQty => $pct) {
-			if ($capilarQty >= $minQty) {
-				$capilarPct = $pct;
-				break;
-			}
-		}
-
-		$changed = false;
-		foreach ($capilarEntries as $entry) {
-			if ($entry['manual']) continue;
-			$line = $entry['line'];
-			// No reducir un descuento base ya mayor que la promo
-			$target = ($capilarPct > 0) ? min(100, max($entry['base'], $capilarPct + $promoCodeDiscount)) : $entry['base'];
+			$target = $getsPromo ? $promoTarget : $entry['base'];
 			if ((float) $line->remise_percent == (float) $target) continue;
 			$invoice->updateline($line->id, $line->desc, $line->subprice, $line->qty, $target, $line->date_start, $line->date_end, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, 'HT', $line->info_bits, $line->product_type, $line->fk_parent_line, 0, $line->fk_fournprice, $line->pa_ht, $line->label, $line->special_code, $line->array_options, $line->situation_percent, $line->fk_unit);
 			$changed = true;
