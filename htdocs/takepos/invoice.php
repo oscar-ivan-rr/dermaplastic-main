@@ -932,7 +932,7 @@ if ($action == "updateprice")
 // Promo DICIEMBRE por categorías diferentes:
 // Vigente del 30 de noviembre al 6 de diciembre y del 22 al 31 de diciembre de 2026 (hora de CDMX).
 // 2 categorías diferentes = 15%, 3 = 20%, 4 o más = 25%.
-// Solo 1 pieza por categoría lleva la promo (la más cara); las demás piezas de
+// Solo 1 pieza por categoría lleva la promo (la de menor precio); las demás piezas de
 // esa categoría se quedan con su descuento base. Si la pieza con promo está en
 // una línea de varias piezas, se separa en una línea de 1 pieza con promo y otra
 // con el resto sin promo.
@@ -996,13 +996,13 @@ if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $promoDicActive
 			$promoEntries[] = array('line' => $line, 'base' => $base, 'manual' => $manual);
 		}
 
-		// De la pieza más cara a la más barata; a igual precio, la línea más antigua
+		// De la pieza más barata a la más cara; a igual precio, la línea más antigua
 		usort($promoEntries, function ($a, $b) {
-			if ($a['line']->subprice != $b['line']->subprice) return ($a['line']->subprice < $b['line']->subprice) ? 1 : -1;
+			if ($a['line']->subprice != $b['line']->subprice) return ($a['line']->subprice < $b['line']->subprice) ? -1 : 1;
 			return $a['line']->id - $b['line']->id;
 		});
 
-		// Cada producto participa con su línea más cara; las demás líneas del mismo producto no llevan promo
+		// Cada producto participa con su línea más barata; las demás líneas del mismo producto no llevan promo
 		$promoLineByProduct = array(); // fk_product => id de línea que puede llevar la promo
 		$candidateCats = array();      // fk_product => categorías, en orden de precio
 		foreach ($promoEntries as $entry) {
@@ -1012,7 +1012,7 @@ if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $promoDicActive
 			$candidateCats[$pid] = $promoProductCats[$pid];
 		}
 
-		// Una categoría por producto, cubriendo el mayor número de categorías y prefiriendo los productos más caros
+		// Una categoría por producto, cubriendo el mayor número de categorías y prefiriendo los productos más baratos
 		$assignedCats = takepos_assign_distinct_categories($candidateCats);
 
 		$promoDicPct = 0;
