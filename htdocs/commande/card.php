@@ -173,8 +173,16 @@ if (empty($reshook))
 			curl_close($ch);
 		}
 		
+		/**
+		 * Descarga la guía Walmart desde la plataforma.
+		 * Con 200 manda el PDF y termina. Con cualquier otro código no manda nada y regresa el
+		 * mensaje para mostrarlo en la ficha. Con 409 (el cliente pidió cancelar, la orden está
+		 * cancelada o es WFS) el pedido no se debe enviar y se muestra el message tal cual (DGL-388).
+		 * @param string $orderId pack_id / purchase order de Walmart
+		 * @return string Mensaje de error
+		 */
 		function printWalmartShippingLabel($orderId) {
-			$url = BACKEND_URL . "api/walmart/erp/orders/$orderId/shipping_label";
+			$url = BACKEND_URL . "api/walmart/erp/orders/" . urlencode($orderId) . "/shipping_label";
 			$headers = [
 				'api-key: ' . WALMART_API_KEY
 			];
@@ -184,18 +192,32 @@ if (empty($reshook))
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 			curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
 			$result = curl_exec($ch);
-			$code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-			header('Content-Type: application/pdf');
-			header('Content-Disposition: attachment; filename="Guia-Walmart-'. $orderId .'.pdf"');
-			header('Content-Length: ' . strlen($result));
-			header('Cache-Control: private, max-age=0, must-revalidate');
-			header('Pragma: public');
-			if ($code === 200) {
-				echo $result;
-			} else {
-				echo "Error {$code}: {$body}";
-			}
+			$code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+			$curlError = curl_error($ch);
 			curl_close($ch);
+
+			if ($code === 200 && $result !== false) {
+				header('Content-Type: application/pdf');
+				header('Content-Disposition: attachment; filename="Guia-Walmart-'. $orderId .'.pdf"');
+				header('Content-Length: ' . strlen($result));
+				header('Cache-Control: private, max-age=0, must-revalidate');
+				header('Pragma: public');
+				echo $result;
+				exit;
+			}
+
+			$decoded = is_string($result) ? json_decode($result, true) : null;
+			$message = (is_array($decoded) && !empty($decoded['message'])) ? (string) $decoded['message'] : '';
+			if ($code === 409 && $message !== '') {
+				return $message;
+			}
+			$error = "No se pudo obtener la guía Walmart (HTTP {$code})";
+			if ($message !== '') {
+				$error .= ': '.$message;
+			} elseif ($curlError) {
+				$error .= ': '.$curlError;
+			}
+			return $error;
 		}
 
 		/**
@@ -203,7 +225,8 @@ if (empty($reshook))
 		 * La plataforma arma el payload y confirma el envío ante Walmart.
 		 * @see notificacion-walmart.pdf
 		 * @param string $purchaseOrderId pack_id / purchase order de Walmart
-		 * @return array{ok:bool,http_code:int,response:string}
+		 * @return array{ok:bool,blocked:bool,http_code:int,message:string,response:string}
+		 *         blocked = 409: el pedido no se debe enviar y Walmart no quedó notificado (DGL-388)
 		 */
 		function notifyWalmartShipping($purchaseOrderId) {
 			$url = rtrim(BACKEND_URL, '/').'/api/walmart/erp/orders/'.urlencode($purchaseOrderId).'/shipping';
@@ -222,9 +245,12 @@ if (empty($reshook))
 			if ($response === false) {
 				$response = $curlError;
 			}
+			$decoded = json_decode((string) $response, true);
 			return array(
 				'ok' => ($httpCode === 200),
+				'blocked' => ($httpCode === 409),
 				'http_code' => $httpCode,
+				'message' => (is_array($decoded) && !empty($decoded['message'])) ? (string) $decoded['message'] : '',
 				'response' => (string) $response,
 			);
 		}
@@ -287,7 +313,9 @@ if (empty($reshook))
 	}elseif($action == 'print_label_liverpool') {
 		printLiverpoolShippingLabel($object->pack_id);
 	}else if($action == 'print_label_walmart') {
-		printWalmartShippingLabel($object->pack_id);
+		// Solo regresa si no hubo guía (con guía manda el PDF y termina)
+		setEventMessages(printWalmartShippingLabel($object->pack_id), null, 'errors');
+		$action = '';
 	}
 	// Synchronize guide number
 	elseif ($action == 'sync_guide') {
@@ -1407,25 +1435,37 @@ if (empty($reshook))
 			setEventMessages($object->error, $object->errors, 'errors');
 		}
 
-		$result = $object->cloture($user);
-		if ($result < 0) {
-			setEventMessages($object->error, $object->errors, 'errors');
+		// Pedidos Walmart: notificar despacho a la plataforma (sin body; solo purchaseOrderId + api-key) ANTES de cerrar
+		// el pedido. Con 409 (el cliente pidió cancelar, la orden está cancelada o es WFS) el pedido no se marca como
+		// enviado y se muestra el message de la plataforma tal cual (DGL-388). No se reintenta.
+		$object->fetch_thirdparty();
+		$thirdpartyName = !empty($object->thirdparty->name) ? $object->thirdparty->name : '';
+		$notify = null;
+		if ($thirdpartyName == 'Walmart' && !empty($object->pack_id)) {
+			$notify = notifyWalmartShipping($object->pack_id);
+		}
+
+		if ($notify !== null && $notify['blocked']) {
+			setEventMessages($notify['message'] !== '' ? $notify['message'] : "Walmart no permite enviar este pedido (HTTP 409).", null, 'errors');
+			$result = 0;
+		} else {
+			$result = $object->cloture($user);
+			if ($result < 0) {
+				setEventMessages($object->error, $object->errors, 'errors');
+				if ($notify !== null && $notify['ok']) {
+					setEventMessages("El envío ya quedó confirmado en Walmart, pero el pedido no se pudo clasificar como enviado.", null, 'warnings');
+				}
+			}
 		}
 
 		if($result1 == 0 && $result > 0 ){
-			$object->fetch_thirdparty();
-			$thirdpartyName = !empty($object->thirdparty->name) ? $object->thirdparty->name : '';
-
-			// Pedidos Walmart: notificar despacho a la plataforma (sin body; solo purchaseOrderId + api-key)
-			if ($thirdpartyName == 'Walmart' && !empty($object->pack_id)) {
-				$notify = notifyWalmartShipping($object->pack_id);
+			if ($notify !== null) {
 				if ($notify['ok']) {
 					setEventMessages("Pedido clasificado como enviado. Notificación Walmart confirmada.", null);
 				} else {
 					$msg = "Pedido clasificado como enviado, pero falló la notificación Walmart (HTTP ".$notify['http_code'].")";
-					$decoded = json_decode($notify['response'], true);
-					if (!empty($decoded['message'])) {
-						$msg .= ': '.$decoded['message'];
+					if ($notify['message'] !== '') {
+						$msg .= ': '.$notify['message'];
 					} elseif (!empty($notify['response'])) {
 						$msg .= ': '.$notify['response'];
 					}

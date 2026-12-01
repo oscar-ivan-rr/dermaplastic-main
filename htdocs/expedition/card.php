@@ -65,7 +65,8 @@ require_once DOL_DOCUMENT_ROOT . '/product/functions.php';
  * Notify the platform that a Walmart order has been shipped.
  *
  * @param string $purchaseOrderId Walmart purchase order / commande pack_id
- * @return array{ok:bool,http_code:int,response:string}
+ * @return array{ok:bool,blocked:bool,http_code:int,message:string,response:string}
+ *         blocked = 409: the order must not be shipped and Walmart was not notified (DGL-388)
  */
 function notifyWalmartShippingFromExpedition($purchaseOrderId)
 {
@@ -90,9 +91,12 @@ function notifyWalmartShippingFromExpedition($purchaseOrderId)
 		$response = $curlError;
 	}
 
+	$decoded = json_decode((string) $response, true);
 	return array(
 		'ok' => ($httpCode === 200),
+		'blocked' => ($httpCode === 409),
 		'http_code' => $httpCode,
+		'message' => (is_array($decoded) && !empty($decoded['message'])) ? (string) $decoded['message'] : '',
 		'response' => (string) $response,
 	);
 }
@@ -454,30 +458,41 @@ if (empty($reshook))
 			$error++;
 		}
 
+		// Notify Walmart before committing: with 409 (customer asked to cancel, order cancelled or WFS) the shipment
+		// and its sale are rolled back and the platform message is shown as is (DGL-388). No automatic retry.
+		$walmartNotify = null;
+		$walmartWithoutPackId = false;
+		if (!$error && !empty($createEcommerceInvoice) && !empty($object->thirdparty->name) && $object->thirdparty->name === 'Walmart') {
+			$walmartOrder = new Commande($db);
+			if (!empty($object->origin_id) && $walmartOrder->fetch($object->origin_id) > 0 && !empty($walmartOrder->pack_id)) {
+				$walmartNotify = notifyWalmartShippingFromExpedition($walmartOrder->pack_id);
+				if ($walmartNotify['blocked']) {
+					setEventMessages($walmartNotify['message'] !== '' ? $walmartNotify['message'] : 'Walmart no permite enviar este pedido (HTTP 409).', null, 'errors');
+					$error++;
+				}
+			} else {
+				$walmartWithoutPackId = true;
+			}
+		}
+
 		if (!$error) {
 			$db->commit();
 			setEventMessages('Envio registrado con éxito.', '');
 
-			// Notify Walmart when its ecommerce shipment is created successfully.
-			if (!empty($createEcommerceInvoice) && !empty($object->thirdparty->name) && $object->thirdparty->name === 'Walmart') {
-				$walmartOrder = new Commande($db);
-				if (!empty($object->origin_id) && $walmartOrder->fetch($object->origin_id) > 0 && !empty($walmartOrder->pack_id)) {
-					$notify = notifyWalmartShippingFromExpedition($walmartOrder->pack_id);
-					if ($notify['ok']) {
-						setEventMessages('Notificación de despacho Walmart confirmada.', null);
-					} else {
-						$msg = 'El envío fue creado, pero falló la notificación Walmart (HTTP '.$notify['http_code'].')';
-						$decoded = json_decode($notify['response'], true);
-						if (!empty($decoded['message'])) {
-							$msg .= ': '.$decoded['message'];
-						} elseif (!empty($notify['response'])) {
-							$msg .= ': '.$notify['response'];
-						}
-						setEventMessages($msg, null, 'warnings');
-					}
+			if ($walmartNotify !== null) {
+				if ($walmartNotify['ok']) {
+					setEventMessages('Notificación de despacho Walmart confirmada.', null);
 				} else {
-					setEventMessages('El envío fue creado, pero no se notificó a Walmart porque el pedido origen no tiene pack_id.', null, 'warnings');
+					$msg = 'El envío fue creado, pero falló la notificación Walmart (HTTP '.$walmartNotify['http_code'].')';
+					if ($walmartNotify['message'] !== '') {
+						$msg .= ': '.$walmartNotify['message'];
+					} elseif (!empty($walmartNotify['response'])) {
+						$msg .= ': '.$walmartNotify['response'];
+					}
+					setEventMessages($msg, null, 'warnings');
 				}
+			} elseif ($walmartWithoutPackId) {
+				setEventMessages('El envío fue creado, pero no se notificó a Walmart porque el pedido origen no tiene pack_id.', null, 'warnings');
 			}
 
 			// Auto-create validated sale for ecommerce third parties (after shipment commit)
