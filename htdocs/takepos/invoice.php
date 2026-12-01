@@ -520,6 +520,11 @@ if ($action == "addline") {
 	$prod = new Product($db);
 	$prod->fetch($idproduct);
 
+	// Si ya hay un código de promoción aplicado, la línea nueva también lo lleva (applypromo solo lo sumó
+	// a las líneas que ya existían). Sin esto la línea queda por debajo de su base + código, las promos
+	// la toman como descuento manual y no le aplican nada.
+	$promoCodeOnAdd = !empty($_SESSION['takepos_promo_discount']) ? (float) $_SESSION['takepos_promo_discount'] : 0;
+
 	if ($prod->type == 1) { //Si el producto es un servicio
 		$customer = new Societe($db);
 		$customer->fetch($invoice->socid);
@@ -534,7 +539,7 @@ if ($action == "addline") {
 
 		$localtax1_tx = get_localtax($tva_tx, 1, $customer, $mysoc, $tva_npr);
 		$localtax2_tx = get_localtax($tva_tx, 2, $customer, $mysoc, $tva_npr);
-		$descuento = 0;
+		$descuento = min(100, $promoCodeOnAdd);
 
 		$idoflineadded = $invoice->addline($prod->description, $price, 1, $tva_tx, $localtax1_tx, $localtax2_tx, $idproduct, $descuento, '', 0, 0, 0, '', $price_base_type, $price_ttc, $prod->type, -1, 0, '', 0, 0, null, 0, '', 0, 100, '', null, 0);
 
@@ -616,6 +621,7 @@ if ($action == "addline") {
 				$localtax2_tx = get_localtax($tva_tx, 2, $customer, $mysoc, $tva_npr);
 
 				$descuento = ($prod->temp_discount != 0) ? $prod->temp_discount : (($prod->desc_max != 0) ? (($prod->desc_max >= 10) ? $customer->remise_percent : $prod->desc_max) : 0);
+				$descuento = min(100, $descuento + $promoCodeOnAdd);
 
 				$idoflineadded = $invoice->addline($prod->description, $price, 1, $tva_tx, $localtax1_tx, $localtax2_tx, $idproduct, $descuento, '', 0, 0, 0, '', $price_base_type, $price_ttc, $prod->type, -1, 0, '', 0, 0, null, 0, '', [], 100, '', null, 0, $lotid);
 
@@ -660,6 +666,7 @@ if ($action == "addline") {
 			$localtax2_tx = get_localtax($tva_tx, 2, $customer, $mysoc, $tva_npr);
 
 			$descuento = ($prod->temp_discount != 0) ? $prod->temp_discount : (($prod->desc_max != 0) ? (($prod->desc_max >= 10) ? $customer->remise_percent : $prod->desc_max) : 0);
+			$descuento = min(100, $descuento + $promoCodeOnAdd);
 
 			$idoflineadded = $invoice->addline($prod->description, $price, 1, $tva_tx, $localtax1_tx, $localtax2_tx, $idproduct, $descuento, '', 0, 0, 0, '', $price_base_type, $price_ttc, $prod->type, -1, 0, '', 0, 0, null, 0, '', [], 100, '', null, 0, $lotid);
 
