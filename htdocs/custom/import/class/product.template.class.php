@@ -30,6 +30,11 @@ class ProductTemplate extends Template {
     private $currencyCode;
 
     /**
+     * @var array Cache de ids de almacen por nombre
+     */
+    private $warehouseIds = array();
+
+    /**
      * Defined product vars
      */
     public $ref;
@@ -230,13 +235,6 @@ class ProductTemplate extends Template {
 				$this->errors['error'][$this->ref]['Actualización']['label'] = "No se pudo actualizar producto $this->ref";
 				$this->errors['error'][$this->ref]['Actualización']['db'] = $this->product->error;
 				$status = -1;
-            }else {
-                $objimp = $this->objimp;
-                if(strpos($this->objimp, '0') !== 0) {
-                    $objimp = '0' . $this->objimp;
-                }
-                $sql = "UPDATE llx_product_extrafields SET objimp='". $objimp . "' WHERE fk_object='". $this->product->id . "'";
-                $this->db->query($sql);
             }
             if ($this->product->checkPercentages($this->wh1percent, $this->wh2percent) != '1')
             {
@@ -293,7 +291,20 @@ class ProductTemplate extends Template {
 				}
 			}
             
-            $this->product->array_options = $this->array_options;
+            // Campos extra: se parte de los valores que ya tiene el producto y solo se
+            // sobreescriben los que el archivo trae con valor. insertExtraFields() borra
+            // y vuelve a insertar el registro completo, asi que lo que no venga aqui se pierde.
+            $options = is_array($this->product->array_options) ? $this->product->array_options : array();
+            foreach ($this->array_options as $key => $value) {
+                if (strlen($value)) {
+                    $options[$key] = $value;
+                }
+            }
+            if (strlen($this->objimp)) {
+                // Excel quita el cero inicial (01, 02, 03...)
+                $options['options_objimp'] = (strpos($this->objimp, '0') !== 0) ? '0' . $this->objimp : $this->objimp;
+            }
+            $this->product->array_options = $options;
 
             if($this->exentoiva == 1){
                 $resFields = $this->product->insertExtraFields();
@@ -961,7 +972,15 @@ class ProductTemplate extends Template {
         }
 		//$product->country_id  	= getCountry($this->fk_country, '3');
 		$product->finished		= 1;
-		$product->fk_default_warehouse = $user->fk_warehouse;
+		// Almacen por defecto: solo se cambia si el archivo trae la columna "almacen" con valor.
+		// Sin ella, un producto existente conserva el suyo y uno nuevo queda en CEDIS
+		// (igual que en la ficha de producto); ya no se usa el almacen del usuario que importa.
+		$default_warehouse = strlen(trim($this->warehouse)) ? $this->getWarehouseId($this->warehouse) : 0;
+		if ($default_warehouse > 0) {
+			$product->fk_default_warehouse = $default_warehouse;
+		} elseif (empty($product->fk_default_warehouse) || $product->fk_default_warehouse < 0) {
+			$product->fk_default_warehouse = $this->getWarehouseId('CEDIS');
+		}
 		
         # Campos calculados
         if (is_numeric($product->desiredstock_principal) || is_numeric($product->desiredstock_gpe))
@@ -1025,6 +1044,37 @@ class ProductTemplate extends Template {
         return $data;
     }
     
+    /**
+     * Busca el id de un almacen por su nombre (ref).
+     * Primero por nombre exacto; si no existe, por coincidencia parcial solo cuando
+     * hay un unico almacen que coincide, para no asignar uno equivocado.
+     *
+     * @param   string  $label  Nombre del almacen
+     * @return  int             Id del almacen, 0 si no se pudo determinar
+     */
+    private function getWarehouseId($label)
+    {
+        $label = trim($label);
+        if (!strlen($label)) return 0;
+        if (isset($this->warehouseIds[$label])) return $this->warehouseIds[$label];
+
+        $id = 0;
+        $sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."entrepot WHERE ref = '".$this->db->escape($label)."'";
+        $res = $this->db->query($sql);
+        if ($res && $this->db->num_rows($res) > 0) {
+            $id = (int) $this->db->fetch_object($res)->rowid;
+        } else {
+            $sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."entrepot WHERE ref LIKE '%".$this->db->escape($label)."%'";
+            $res = $this->db->query($sql);
+            if ($res && $this->db->num_rows($res) == 1) {
+                $id = (int) $this->db->fetch_object($res)->rowid;
+            }
+        }
+
+        $this->warehouseIds[$label] = $id;
+        return $id;
+    }
+
     public function adjustStocks($warehouse_label)
     {
     	global $user;
