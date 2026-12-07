@@ -106,11 +106,12 @@ if($action == 'export')
             'Empaque',
             'Cantidad dentro del empaque',
             'Categoria',
-            'Exentoiva',
+            // The position of each column is the id export.php uses to pick it: keep both lists in the same order
             'Stock en sucursal',
-            'Ubicacion',
+            'Exentoiva',
             'Objeto impuesto',
-            'Tasa de IVA'
+            'Tasa de IVA',
+            'Ubicacion'
         );
 
         print $form->multiselectarray("products_col", $data, '', '', 0, '', 0, '100%');
