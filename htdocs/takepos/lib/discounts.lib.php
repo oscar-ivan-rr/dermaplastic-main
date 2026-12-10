@@ -25,6 +25,26 @@ function takepos_product_base_discount($prod, $customerRemise = 0)
 }
 
 /**
+ * Códigos de promoción fijos del PTV. Son reutilizables (no viven en llx_takepos_promo_code).
+ *  - PROMO01 .. PROMO10: suman 1% .. 10% al descuento que ya trae cada línea.
+ *  - PROMO30, PROMO35, PROMO40: ignoran el descuento de las líneas y dejan todo el ticket en ese %.
+ *
+ * @param string $code Código en mayúsculas
+ * @return array|null  array('discount' => float, 'mode' => 'add'|'replace') o null si no es un código fijo
+ */
+function takepos_fixed_promo_code($code)
+{
+	$replace = array('PROMO30' => 30, 'PROMO35' => 35, 'PROMO40' => 40);
+	if (isset($replace[$code])) {
+		return array('discount' => (float) $replace[$code], 'mode' => 'replace');
+	}
+	if (preg_match('/^PROMO(0[1-9]|10)$/', (string) $code, $m)) {
+		return array('discount' => (float) $m[1], 'mode' => 'add');
+	}
+	return null;
+}
+
+/**
  * ¿La línea tiene un descuento manual por debajo del base? (incluye 0%).
  * Esas líneas no deben tocarse al recomputar promos.
  *

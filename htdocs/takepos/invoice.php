@@ -136,50 +136,73 @@ else $soc->fetch($conf->global->$constforcompanyid);
 if ($action == "applypromo") {
     $code = strtoupper(trim(GETPOST('code', 'alpha')));
     header('Content-Type: application/json');
+    include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
 
-    // Single-use codes: the code is reserved for this draft invoice and marked as used when the sale is paid
-    $promo = null;
-    if ($placeid > 0 && $code != '') {
-        $sql = "SELECT rowid, discount, date_used FROM ".MAIN_DB_PREFIX."takepos_promo_code";
-        $sql .= " WHERE code = '".$db->escape($code)."'";
-        $resql = $db->query($sql);
-        if ($resql) $promo = $db->fetch_object($resql);
-    }
-    if (!$promo) {
-        echo json_encode(array('success' => false, 'error' => 'Código de promoción inválido'));
+    // Solo un código por ticket (también evita aplicarlo dos veces con un doble clic)
+    if (!empty($_SESSION['takepos_promo_code'])) {
+        echo json_encode(array('success' => false, 'error' => 'Ya hay un código aplicado, quítalo antes de usar otro'));
         exit;
     }
-    if (!empty($promo->date_used)) {
-        echo json_encode(array('success' => false, 'error' => 'Este código ya fue utilizado'));
-        exit;
-    }
-    // Reserve atomically. A reservation held by an invoice that is no longer a draft (deleted or abandoned) is released.
-    $sql = "UPDATE ".MAIN_DB_PREFIX."takepos_promo_code SET fk_facture = ".((int) $placeid);
-    $sql .= " WHERE rowid = ".((int) $promo->rowid)." AND date_used IS NULL";
-    $sql .= " AND (fk_facture IS NULL OR fk_facture = ".((int) $placeid);
-    $sql .= " OR fk_facture NOT IN (SELECT f.rowid FROM ".MAIN_DB_PREFIX."facture f WHERE f.fk_statut = ".Facture::STATUS_DRAFT."))";
-    $resql = $db->query($sql);
-    if (!$resql || $db->affected_rows($resql) < 1) {
-        // affected_rows is 0 also when the code was already reserved for this same invoice, so check that case
-        $sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."takepos_promo_code WHERE rowid = ".((int) $promo->rowid)." AND fk_facture = ".((int) $placeid)." AND date_used IS NULL";
-        $resql = $db->query($sql);
-        if (!$resql || !$db->fetch_object($resql)) {
-            echo json_encode(array('success' => false, 'error' => 'Este código está en uso en otra venta'));
+
+    // Códigos fijos reutilizables (PROMO01..PROMO10, PROMO30/35/40): no usan la tabla ni se reservan
+    $fixedPromo = ($placeid > 0) ? takepos_fixed_promo_code($code) : null;
+    $promoMode = 'add';
+    if ($fixedPromo) {
+        $promoDiscount = $fixedPromo['discount'];
+        $promoMode = $fixedPromo['mode'];
+    } else {
+        // Single-use codes: the code is reserved for this draft invoice and marked as used when the sale is paid
+        $promo = null;
+        if ($placeid > 0 && $code != '') {
+            $sql = "SELECT rowid, discount, date_used FROM ".MAIN_DB_PREFIX."takepos_promo_code";
+            $sql .= " WHERE code = '".$db->escape($code)."'";
+            $resql = $db->query($sql);
+            if ($resql) $promo = $db->fetch_object($resql);
+        }
+        if (!$promo) {
+            echo json_encode(array('success' => false, 'error' => 'Código de promoción inválido'));
             exit;
         }
+        if (!empty($promo->date_used)) {
+            echo json_encode(array('success' => false, 'error' => 'Este código ya fue utilizado'));
+            exit;
+        }
+        // Reserve atomically. A reservation held by an invoice that is no longer a draft (deleted or abandoned) is released.
+        $sql = "UPDATE ".MAIN_DB_PREFIX."takepos_promo_code SET fk_facture = ".((int) $placeid);
+        $sql .= " WHERE rowid = ".((int) $promo->rowid)." AND date_used IS NULL";
+        $sql .= " AND (fk_facture IS NULL OR fk_facture = ".((int) $placeid);
+        $sql .= " OR fk_facture NOT IN (SELECT f.rowid FROM ".MAIN_DB_PREFIX."facture f WHERE f.fk_statut = ".Facture::STATUS_DRAFT."))";
+        $resql = $db->query($sql);
+        if (!$resql || $db->affected_rows($resql) < 1) {
+            // affected_rows is 0 also when the code was already reserved for this same invoice, so check that case
+            $sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."takepos_promo_code WHERE rowid = ".((int) $promo->rowid)." AND fk_facture = ".((int) $placeid)." AND date_used IS NULL";
+            $resql = $db->query($sql);
+            if (!$resql || !$db->fetch_object($resql)) {
+                echo json_encode(array('success' => false, 'error' => 'Este código está en uso en otra venta'));
+                exit;
+            }
+        }
+        $promoDiscount = (float) $promo->discount;
     }
 
     if ($placeid > 0) {
-        $_SESSION['takepos_promo_discount'] = (float) $promo->discount;
+        $_SESSION['takepos_promo_discount'] = $promoDiscount;
         $_SESSION['takepos_promo_code'] = $code;
-        $promoDiscount = (float) $promo->discount;
+        $_SESSION['takepos_promo_mode'] = $promoMode;
+        // Modo 'replace': se guarda el descuento que tenía cada línea para devolverlo si se quita el código
+        $_SESSION['takepos_promo_prev'] = array();
         $invoice->fetch($placeid);
         foreach ($invoice->lines as $line) {
-            $combined = min(100, $line->remise_percent + $promoDiscount);
+            if ($promoMode == 'replace') {
+                $_SESSION['takepos_promo_prev'][$line->id] = (float) $line->remise_percent;
+                $combined = $promoDiscount;
+            } else {
+                $combined = min(100, $line->remise_percent + $promoDiscount);
+            }
             $invoice->updateline($line->id, $line->desc, $line->subprice, $line->qty, $combined, $line->date_start, $line->date_end, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, 'HT', $line->info_bits, $line->product_type, $line->fk_parent_line, 0, $line->fk_fournprice, $line->pa_ht, $line->label, $line->special_code, $line->array_options, $line->situation_percent, $line->fk_unit);
         }
         $invoice->fetch($placeid);
-        echo json_encode(array('success' => true, 'discount' => $promoDiscount, 'new_total' => $invoice->total_ttc));
+        echo json_encode(array('success' => true, 'discount' => $promoDiscount, 'mode' => $promoMode, 'new_total' => $invoice->total_ttc));
     } else {
         echo json_encode(array('success' => false, 'error' => 'Código de promoción inválido'));
     }
@@ -194,10 +217,30 @@ if ($action == "removepromo") {
         $sql = "UPDATE ".MAIN_DB_PREFIX."takepos_promo_code SET fk_facture = NULL";
         $sql .= " WHERE code = '".$db->escape($_SESSION['takepos_promo_code'])."' AND fk_facture = ".((int) $placeid)." AND date_used IS NULL";
         $db->query($sql);
-        unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code']);
+        $promoReplaces = (isset($_SESSION['takepos_promo_mode']) && $_SESSION['takepos_promo_mode'] == 'replace');
+        $promoPrev = !empty($_SESSION['takepos_promo_prev']) ? $_SESSION['takepos_promo_prev'] : array();
+        unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code'], $_SESSION['takepos_promo_mode'], $_SESSION['takepos_promo_prev']);
+        if ($promoReplaces) include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
         $invoice->fetch($placeid);
         foreach ($invoice->lines as $line) {
-            $restored = max(0, $line->remise_percent - $promoDiscount);
+            if ($promoReplaces) {
+                // Una línea que ya no está en el % del código fue cambiada a mano después: se respeta
+                if ((float) $line->remise_percent != $promoDiscount) continue;
+                if (isset($promoPrev[$line->id])) {
+                    $restored = (float) $promoPrev[$line->id];
+                } else {
+                    // Línea agregada con el código ya puesto: vuelve al descuento base de su producto (servicios: 0)
+                    $restored = 0;
+                    if ($line->fk_product > 0) {
+                        $prod = new Product($db);
+                        if ($prod->fetch($line->fk_product) > 0 && $prod->type != 1) {
+                            $restored = takepos_product_base_discount($prod, (float) $soc->remise_percent);
+                        }
+                    }
+                }
+            } else {
+                $restored = max(0, $line->remise_percent - $promoDiscount);
+            }
             $invoice->updateline($line->id, $line->desc, $line->subprice, $line->qty, $restored, $line->date_start, $line->date_end, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, 'HT', $line->info_bits, $line->product_type, $line->fk_parent_line, 0, $line->fk_fournprice, $line->pa_ht, $line->label, $line->special_code, $line->array_options, $line->situation_percent, $line->fk_unit);
         }
         $invoice->fetch($placeid);
@@ -481,7 +524,7 @@ if ($action == 'valid' && $user->rights->facture->creer) {
 	$sql .= " WHERE fk_facture = ".((int) $invoice->id)." AND date_used IS NULL";
 	$db->query($sql);
 
-	unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code']);
+	unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code'], $_SESSION['takepos_promo_mode'], $_SESSION['takepos_promo_prev']);
 	unset($_SESSION['takepos_manual_discount_lines'][$invoice->id]);
 }
 
@@ -524,6 +567,8 @@ if ($action == "addline") {
 	// a las líneas que ya existían). Sin esto la línea queda por debajo de su base + código, las promos
 	// la toman como descuento manual y no le aplican nada.
 	$promoCodeOnAdd = !empty($_SESSION['takepos_promo_discount']) ? (float) $_SESSION['takepos_promo_discount'] : 0;
+	// Códigos tipo PROMO40: el % del código sustituye al descuento del producto en vez de sumarse
+	$promoCodeReplaces = ($promoCodeOnAdd > 0 && isset($_SESSION['takepos_promo_mode']) && $_SESSION['takepos_promo_mode'] == 'replace');
 
 	if ($prod->type == 1) { //Si el producto es un servicio
 		$customer = new Societe($db);
@@ -621,7 +666,7 @@ if ($action == "addline") {
 				$localtax2_tx = get_localtax($tva_tx, 2, $customer, $mysoc, $tva_npr);
 
 				$descuento = ($prod->temp_discount != 0) ? $prod->temp_discount : (($prod->desc_max != 0) ? (($prod->desc_max >= 10) ? $customer->remise_percent : $prod->desc_max) : 0);
-				$descuento = min(100, $descuento + $promoCodeOnAdd);
+				$descuento = $promoCodeReplaces ? $promoCodeOnAdd : min(100, $descuento + $promoCodeOnAdd);
 
 				$idoflineadded = $invoice->addline($prod->description, $price, 1, $tva_tx, $localtax1_tx, $localtax2_tx, $idproduct, $descuento, '', 0, 0, 0, '', $price_base_type, $price_ttc, $prod->type, -1, 0, '', 0, 0, null, 0, '', [], 100, '', null, 0, $lotid);
 
@@ -666,7 +711,7 @@ if ($action == "addline") {
 			$localtax2_tx = get_localtax($tva_tx, 2, $customer, $mysoc, $tva_npr);
 
 			$descuento = ($prod->temp_discount != 0) ? $prod->temp_discount : (($prod->desc_max != 0) ? (($prod->desc_max >= 10) ? $customer->remise_percent : $prod->desc_max) : 0);
-			$descuento = min(100, $descuento + $promoCodeOnAdd);
+			$descuento = $promoCodeReplaces ? $promoCodeOnAdd : min(100, $descuento + $promoCodeOnAdd);
 
 			$idoflineadded = $invoice->addline($prod->description, $price, 1, $tva_tx, $localtax1_tx, $localtax2_tx, $idproduct, $descuento, '', 0, 0, 0, '', $price_base_type, $price_ttc, $prod->type, -1, 0, '', 0, 0, null, 0, '', [], 100, '', null, 0, $lotid);
 
@@ -762,6 +807,13 @@ if ($action == "delete") {
 				$res = $invoice->deleteline($line->id);
 			}
 			unset($_SESSION['takepos_manual_discount_lines'][$placeid]);
+			// El ticket se vacía: el código de promoción no debe pasar a la siguiente venta
+			if (!empty($_SESSION['takepos_promo_code'])) {
+				$sql = "UPDATE ".MAIN_DB_PREFIX."takepos_promo_code SET fk_facture = NULL";
+				$sql .= " WHERE code = '".$db->escape($_SESSION['takepos_promo_code'])."' AND fk_facture = ".((int) $placeid)." AND date_used IS NULL";
+				$db->query($sql);
+			}
+			unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code'], $_SESSION['takepos_promo_mode'], $_SESSION['takepos_promo_prev']);
         	// $sql = "DELETE FROM ".MAIN_DB_PREFIX."facturedet_extrafields where fk_object = ".$placeid;
         	// $resql1 = $db->query($sql);
         	// $sql = "DELETE FROM ".MAIN_DB_PREFIX."facturedet where fk_facture = ".$placeid;
@@ -952,7 +1004,10 @@ foreach ($PROMO_DIC_RANGES as $range) {
 	if ($promoDicToday >= $range[0] && $promoDicToday <= $range[1]) $promoDicActive = true;
 }
 
-if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $promoDicActive) {
+// Con un código que sustituye descuentos (PROMO30/35/40) todo el ticket va al % del código y esta promo no aplica
+$promoCodeReplacesAll = (!empty($_SESSION['takepos_promo_discount']) && isset($_SESSION['takepos_promo_mode']) && $_SESSION['takepos_promo_mode'] == 'replace');
+
+if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $promoDicActive && !$promoCodeReplacesAll) {
 	include_once DOL_DOCUMENT_ROOT.'/categories/class/categorie.class.php';
 	include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
 

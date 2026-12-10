@@ -326,7 +326,8 @@ else print "var received=0;";
 			dataType: 'json',
 			success: function(resp) {
 				if (resp.success) {
-					$('#promo-msg').html('<span style="color:#dff0d8;">✓ Descuento del ' + resp.discount + '% aplicado</span>');
+					var promoText = (resp.mode == 'replace') ? resp.discount + '% a todo el ticket (sustituye los descuentos)' : 'Descuento del ' + resp.discount + '% aplicado';
+					$('#promo-msg').html('<span style="color:#dff0d8;">✓ ' + promoText + '</span>');
 					$('#promo-code-input').prop('readonly', true);
 					$('#promo-apply-btn').prop('disabled', true).css({'background':'#888', 'cursor':'not-allowed'});
 					setTimeout(function() { location.reload(); }, 900);
@@ -410,7 +411,7 @@ else print "var received=0;";
         </center>
         <div id="promo-msg" style="font-size:12px; text-align:center; min-height:15px; margin-top:2px;">
             <?php if (!empty($_SESSION['takepos_promo_code'])): ?>
-                <span style="color:#dff0d8;">✓ <?php echo htmlspecialchars($_SESSION['takepos_promo_code']); ?> (<?php echo $_SESSION['takepos_promo_discount']; ?>% desc.)</span>
+                <span style="color:#dff0d8;">✓ <?php echo htmlspecialchars($_SESSION['takepos_promo_code']); ?> (<?php echo $_SESSION['takepos_promo_discount']; ?>% <?php echo (isset($_SESSION['takepos_promo_mode']) && $_SESSION['takepos_promo_mode'] == 'replace') ? 'a todo el ticket' : 'desc.'; ?>)</span>
             <?php endif; ?>
         </div>
     </div>
