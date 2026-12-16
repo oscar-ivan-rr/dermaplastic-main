@@ -17,6 +17,7 @@ require_once DOL_DOCUMENT_ROOT . '/categories/class/categorie.class.php';
 require_once DOL_DOCUMENT_ROOT . '/user/class/user.class.php';
 require_once DOL_DOCUMENT_ROOT . '/product/stock/class/productlot.class.php';
 require_once DOL_DOCUMENT_ROOT.'/product/class/html.formproduct.class.php';
+require_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
 ini_set('display_errors', '0');
 date_default_timezone_set("GMT");
 global $conf, $langs;
@@ -79,6 +80,8 @@ if (!$sortorder) $sortorder = "DESC";
 if (!$sortfield) $sortfield = "qty";
 
 $titlepage = "Reporte de ventas";
+// Códigos de promoción usados en TakePOS. Si la tabla no se puede crear el reporte sigue funcionando sin la columna llena.
+$promoUseOk = takepos_promo_use_ensure_table($db);
 // Validar si se requiere el reporte por factura o agrupado por producto
 if(empty($group)){
 	$sql = "SELECT DISTINCT s.nom as name, s.rowid as socid, s.code_client, s.email,";
@@ -86,11 +89,13 @@ if(empty($group)){
 	$sql .= " d.rowid, d.total_ht as total_ht, d.total_ttc as total_ttc, d.qty, d.description, d.fk_product as id_product,";
 	$sql .= " p.rowid as prodid, p.ref as prodref, p.barcode, p.tosell, p.tobuy, p.tobatch, (d.subprice * d.qty) as price, ";
 	$sql .= " (COALESCE(d.buy_price_ht, 0)* d.qty) as cost, (d.total_ht - (COALESCE(d.buy_price_ht, 0) * d.qty)) as profit, ((d.subprice * d.qty) - (COALESCE(d.buy_price_ht, 0) * d.qty)) as profit_without_disc, ";
-	$sql .= " lfe.batch, lfe.expdate as eatby";
+	$sql .= " lfe.batch, lfe.expdate as eatby,";
+	$sql .= $promoUseOk ? " pu.code as promo_code, pu.discount as promo_discount" : " NULL as promo_code, NULL as promo_discount";
 	$sql .= " FROM " . MAIN_DB_PREFIX . "societe s";
 	$sql .= " LEFT JOIN " . MAIN_DB_PREFIX . "facture f ON s.rowid = f.fk_soc";
 	$sql .= " LEFT JOIN " . MAIN_DB_PREFIX . "facturedet d ON f.rowid = d.fk_facture";
 	$sql .= " LEFT JOIN " . MAIN_DB_PREFIX . "facturedet_extrafields lfe ON lfe.fk_object = d.rowid ";
+	if ($promoUseOk) $sql .= " LEFT JOIN " . MAIN_DB_PREFIX . "takepos_promo_use pu ON pu.fk_facture = f.rowid";
 	$sql .= " LEFT JOIN " . MAIN_DB_PREFIX . "categorie_product lcp ON d.fk_product = lcp.fk_product";
 	$sql .= " LEFT JOIN " . MAIN_DB_PREFIX . "product p ON p.rowid = d.fk_product";
 	$sql .= " WHERE f.entity IN (" . getEntity('invoice') . ") AND f.fk_statut >= 1 AND f.paye=1 ";
@@ -135,9 +140,12 @@ if(empty($group)){
 } else {
 	$sql = "SELECT DISTINCT p.rowid as prodid, p.barcode, p.ref as prodref, p.barcode, COALESCE(qty_sum, 0) as qty";
 	$sql .= ", COALESCE(sum_subquery.cost_price, 0) as cost, (sum_subquery.total_ht - COALESCE(sum_subquery.cost_price, 0)) as profit, (sum_subquery.price - COALESCE(sum_subquery.cost_price, 0)) as profit_without_disc";
-	$sql .= ", sum_subquery.price, sum_subquery.total_ht, sum_subquery.paye FROM llx_product p ";
-	$sql .= "JOIN (SELECT d.fk_product as product_id, SUM(d.buy_price_ht * d.qty) as cost_price, SUM(d.qty) as qty_sum, SUM(d.subprice * d.qty) as price, SUM(d.total_ht) as total_ht, f.paye ";
+	$sql .= ", sum_subquery.price, sum_subquery.total_ht, sum_subquery.paye, COALESCE(sum_subquery.qty_promo, 0) as qty_promo FROM llx_product p ";
+	$sql .= "JOIN (SELECT d.fk_product as product_id, SUM(d.buy_price_ht * d.qty) as cost_price, SUM(d.qty) as qty_sum, SUM(d.subprice * d.qty) as price, SUM(d.total_ht) as total_ht, f.paye";
+	// Piezas vendidas en tickets donde se aplicó un código de promoción
+	$sql .= $promoUseOk ? ", SUM(CASE WHEN pu.rowid IS NOT NULL THEN d.qty ELSE 0 END) as qty_promo " : ", 0 as qty_promo ";
 	$sql .= "FROM llx_societe s LEFT JOIN llx_facture f ON s.rowid = f.fk_soc LEFT JOIN llx_facturedet d ON f.rowid = d.fk_facture ";
+	if ($promoUseOk) $sql .= "LEFT JOIN " . MAIN_DB_PREFIX . "takepos_promo_use pu ON pu.fk_facture = f.rowid ";
 	$sql .= "WHERE f.entity IN (1) AND f.fk_statut >= 1 AND f.paye = 1 ";
 	if ($warehouse) {
 		$sql .= " AND f.ref LIKE '" . $warehouse->ref . "%'";
@@ -213,6 +221,18 @@ if ($searchCategoryProductList) $param .= '&search_category_product_list=' . url
 if ($limit > 0 && $limit != $conf->liste_limit) $param .= '&limit=' . urlencode($limit);
 
 /**
+ * Código de promoción del ticket para mostrar en el reporte: "PROMO05 (5%)" o "No".
+ *
+ * @param object $row Fila con promo_code y promo_discount
+ * @return string
+ */
+function best_seller_promo_label($row)
+{
+	if (empty($row->promo_code)) return 'No';
+	return $row->promo_code . ' (' . (float) $row->promo_discount . '%)';
+}
+
+/**
  * Actions
  */
 if ($sqlexport) {
@@ -242,6 +262,7 @@ if ($sqlexport) {
 				$langs->trans("Subtotal sin descuento"),
 				$langs->trans("Utilidad"),
 				$langs->trans("Utilidad sin descuento"),
+				utf8_decode("Código de descuento"),
 			);
 		} else {
 			$titles = array(
@@ -254,6 +275,7 @@ if ($sqlexport) {
 				$langs->trans("Subtotal sin descuento"),
 				$langs->trans("Utilidad"),
 				$langs->trans("Utilidad sin descuento"),
+				utf8_decode("Vendidos con código"),
 			);
 		}
 
@@ -294,6 +316,8 @@ if ($sqlexport) {
 			array_push($out, $row->price ? number_format($row->price, 2) : '0');
 			array_push($out, $row->profit ? number_format($row->profit, 2) : '0');
 			array_push($out, $row->profit_without_disc ? number_format($row->profit_without_disc, 2) : '0');
+			if (empty($group2)) array_push($out, best_seller_promo_label($row));
+			else array_push($out, number_format($row->qty_promo));
 
 			fputcsv($outputBuffer, $out, ",");
 			$total_qty += $row->qty;
@@ -302,13 +326,14 @@ if ($sqlexport) {
 			$total_cost += $row->cost;
 			$total_profit += $row->profit;
 			$total_profit_without_disc += $row->profit_without_disc;
+			$total_qty_promo += $row->qty_promo;
 		}
 		// Totales
 		$totals = array();
 		if (empty($group2)){
-			$totals = array('TOTALES', '', '', '', '', '', '', '', '', number_format($total_qty, 2), number_format($total_cost, 2), number_format($total_ht, 2), number_format($total_price, 2), number_format($total_profit, 2), number_format($total_profit_without_disc, 2));
+			$totals = array('TOTALES', '', '', '', '', '', '', '', '', number_format($total_qty, 2), number_format($total_cost, 2), number_format($total_ht, 2), number_format($total_price, 2), number_format($total_profit, 2), number_format($total_profit_without_disc, 2), '');
 		} else {
-			$totals = array('TOTALES', '', '', number_format($total_qty, 2), number_format($total_cost, 2), number_format($total_ht, 2), number_format($total_price, 2), number_format($total_profit, 2), number_format($total_profit_without_disc, 2));
+			$totals = array('TOTALES', '', '', number_format($total_qty, 2), number_format($total_cost, 2), number_format($total_ht, 2), number_format($total_price, 2), number_format($total_profit, 2), number_format($total_profit_without_disc, 2), number_format($total_qty_promo));
 		}
 		fputcsv($outputBuffer, $totals, ",");
 
@@ -492,6 +517,8 @@ print_liste_field_titre($langs->trans("Subtotal"), $_SERVER["PHP_SELF"], "total_
 print_liste_field_titre($langs->trans("Subtotal sin descuento"), $_SERVER["PHP_SELF"], "price", "", $param, "", $sortfield, $sortorder, "");
 print_liste_field_titre($langs->trans("Utilidad"), $_SERVER["PHP_SELF"], "profit", "", $param, "", $sortfield, $sortorder, "");
 print_liste_field_titre($langs->trans("Utilidad sin descuento"), $_SERVER["PHP_SELF"], "profit_without_disc", "", $param, "", $sortfield, $sortorder, "");
+if (empty($group)) print_liste_field_titre("Código de descuento", $_SERVER["PHP_SELF"], "promo_code", "", $param, "", $sortfield, $sortorder, "");
+else print_liste_field_titre("Vendidos con código", $_SERVER["PHP_SELF"], "qty_promo", "", $param, "", $sortfield, $sortorder, "");
 print '</tr>';
 
 if ($resql > 0) {
@@ -539,6 +566,7 @@ if ($resql > 0) {
 		$total_cost += $row->cost;
 		$total_profit += $row->profit;
 		$total_profit_without_disc += $row->profit_without_disc;
+		$total_qty_promo += $row->qty_promo;
 
 		if (empty($group)) print "<td>" . $facturestatic->getNomUrl(1) . "</td>";
 		if(empty($group)) print "<td>" . ($seller ? $seller->getNomUrl(1) : '') . "</td>";
@@ -555,18 +583,21 @@ if ($resql > 0) {
 		print "<td>" . number_format($row->price, 2) . "</td>";
 		print "<td>" . number_format($row->profit, 2) . "</td>";
 		print "<td>" . number_format($row->profit_without_disc, 2) . "</td>";
+		if (empty($group)) print "<td>" . dol_escape_htmltag(best_seller_promo_label($row)) . "</td>";
+		else print "<td>" . number_format($row->qty_promo) . "</td>";
 		print "</tr>";
 	}
 	print '<tr class="liste_total">';
 	if ($num < $limit) print '<td class="left">' . $langs->trans("Total") . '</td>';
 	else print '<td class="left">' . $langs->trans("Totalforthispage") . '</td>';
-	print '<td '.(empty($group)? 'colspan="8"' : '').' ></td>';
+	print '<td colspan="'.(empty($group) ? 8 : 2).'"></td>';
 	print '<td class="left">' . $total_qty . '</td>';
 	print '<td align="left">' . price($total_cost) . '</td>';
 	print '<td align="left">' . price($total_ht) . '</td>';
 	print '<td align="left">' . price($total_price) . '</td>';
 	print '<td align="left">' . price($total_profit) . '</td>';
 	print '<td align="left">' . price($total_profit_without_disc) . '</td>';
+	print '<td class="left">' . (empty($group) ? '' : $total_qty_promo) . '</td>';
 	print '</tr>';
 }
 print '</table>';

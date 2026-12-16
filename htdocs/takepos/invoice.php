@@ -189,6 +189,8 @@ if ($action == "applypromo") {
         $_SESSION['takepos_promo_discount'] = $promoDiscount;
         $_SESSION['takepos_promo_code'] = $code;
         $_SESSION['takepos_promo_mode'] = $promoMode;
+        // Registro del código usado en este ticket (lo muestra el reporte Venta por Producto)
+        takepos_promo_use_save($db, $placeid, $code, $promoDiscount, $promoMode, $user->id);
         // Modo 'replace': se guarda el descuento que tenía cada línea para devolverlo si se quita el código
         $_SESSION['takepos_promo_prev'] = array();
         $invoice->fetch($placeid);
@@ -217,10 +219,11 @@ if ($action == "removepromo") {
         $sql = "UPDATE ".MAIN_DB_PREFIX."takepos_promo_code SET fk_facture = NULL";
         $sql .= " WHERE code = '".$db->escape($_SESSION['takepos_promo_code'])."' AND fk_facture = ".((int) $placeid)." AND date_used IS NULL";
         $db->query($sql);
+        include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
+        takepos_promo_use_delete($db, $placeid);
         $promoReplaces = (isset($_SESSION['takepos_promo_mode']) && $_SESSION['takepos_promo_mode'] == 'replace');
         $promoPrev = !empty($_SESSION['takepos_promo_prev']) ? $_SESSION['takepos_promo_prev'] : array();
         unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code'], $_SESSION['takepos_promo_mode'], $_SESSION['takepos_promo_prev']);
-        if ($promoReplaces) include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
         $invoice->fetch($placeid);
         foreach ($invoice->lines as $line) {
             if ($promoReplaces) {
@@ -813,6 +816,8 @@ if ($action == "delete") {
 				$sql .= " WHERE code = '".$db->escape($_SESSION['takepos_promo_code'])."' AND fk_facture = ".((int) $placeid)." AND date_used IS NULL";
 				$db->query($sql);
 			}
+			include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
+			takepos_promo_use_delete($db, $placeid);
 			unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code'], $_SESSION['takepos_promo_mode'], $_SESSION['takepos_promo_prev']);
         	// $sql = "DELETE FROM ".MAIN_DB_PREFIX."facturedet_extrafields where fk_object = ".$placeid;
         	// $resql1 = $db->query($sql);
