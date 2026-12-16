@@ -327,6 +327,7 @@ else print "var received=0;";
 			success: function(resp) {
 				if (resp.success) {
 					var promoText = (resp.mode == 'replace') ? resp.discount + '% a todo el ticket (sustituye los descuentos)' : 'Descuento del ' + resp.discount + '% aplicado';
+					if (resp.excluded > 0) promoText += ' · no aplica a ' + resp.excluded + (resp.excluded == 1 ? ' producto' : ' productos') + ' con descuento máximo 0%';
 					$('#promo-msg').html('<span style="color:#dff0d8;">✓ ' + promoText + '</span>');
 					$('#promo-code-input').prop('readonly', true);
 					$('#promo-apply-btn').prop('disabled', true).css({'background':'#888', 'cursor':'not-allowed'});

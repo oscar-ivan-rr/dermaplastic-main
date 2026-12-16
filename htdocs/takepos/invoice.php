@@ -144,10 +144,27 @@ if ($action == "applypromo") {
         exit;
     }
 
+    // Los productos con descuento máximo en 0 no llevan el código. Si ningún producto del ticket lo admite
+    // no se aplica (así un código de un solo uso no se reserva ni se gasta en un ticket donde no descuenta nada).
+    $promoEligibleLines = 0;
+    $promoExcludedLines = 0;
+    if ($placeid > 0) {
+        $invoice->fetch($placeid);
+        foreach ($invoice->lines as $line) {
+            if (takepos_promo_code_excluded($db, $line->fk_product)) $promoExcludedLines++;
+            else $promoEligibleLines++;
+        }
+    }
+    $promoNoEligibleError = ($promoExcludedLines > 0 && $promoEligibleLines == 0) ? 'Los productos de este ticket no admiten descuento (descuento máximo 0%)' : '';
+
     // Códigos fijos reutilizables (PROMO01..PROMO10, PROMO30/35/40): no usan la tabla ni se reservan
     $fixedPromo = ($placeid > 0) ? takepos_fixed_promo_code($code) : null;
     $promoMode = 'add';
     if ($fixedPromo) {
+        if ($promoNoEligibleError) {
+            echo json_encode(array('success' => false, 'error' => $promoNoEligibleError));
+            exit;
+        }
         $promoDiscount = $fixedPromo['discount'];
         $promoMode = $fixedPromo['mode'];
     } else {
@@ -165,6 +182,10 @@ if ($action == "applypromo") {
         }
         if (!empty($promo->date_used)) {
             echo json_encode(array('success' => false, 'error' => 'Este código ya fue utilizado'));
+            exit;
+        }
+        if ($promoNoEligibleError) {
+            echo json_encode(array('success' => false, 'error' => $promoNoEligibleError));
             exit;
         }
         // Reserve atomically. A reservation held by an invoice that is no longer a draft (deleted or abandoned) is released.
@@ -195,6 +216,8 @@ if ($action == "applypromo") {
         $_SESSION['takepos_promo_prev'] = array();
         $invoice->fetch($placeid);
         foreach ($invoice->lines as $line) {
+            // Productos con descuento máximo en 0: se quedan con su descuento
+            if (takepos_promo_code_excluded($db, $line->fk_product)) continue;
             if ($promoMode == 'replace') {
                 $_SESSION['takepos_promo_prev'][$line->id] = (float) $line->remise_percent;
                 $combined = $promoDiscount;
@@ -204,7 +227,7 @@ if ($action == "applypromo") {
             $invoice->updateline($line->id, $line->desc, $line->subprice, $line->qty, $combined, $line->date_start, $line->date_end, $line->tva_tx, $line->localtax1_tx, $line->localtax2_tx, 'HT', $line->info_bits, $line->product_type, $line->fk_parent_line, 0, $line->fk_fournprice, $line->pa_ht, $line->label, $line->special_code, $line->array_options, $line->situation_percent, $line->fk_unit);
         }
         $invoice->fetch($placeid);
-        echo json_encode(array('success' => true, 'discount' => $promoDiscount, 'mode' => $promoMode, 'new_total' => $invoice->total_ttc));
+        echo json_encode(array('success' => true, 'discount' => $promoDiscount, 'mode' => $promoMode, 'excluded' => $promoExcludedLines, 'new_total' => $invoice->total_ttc));
     } else {
         echo json_encode(array('success' => false, 'error' => 'Código de promoción inválido'));
     }
@@ -226,6 +249,8 @@ if ($action == "removepromo") {
         unset($_SESSION['takepos_promo_discount'], $_SESSION['takepos_promo_code'], $_SESSION['takepos_promo_mode'], $_SESSION['takepos_promo_prev']);
         $invoice->fetch($placeid);
         foreach ($invoice->lines as $line) {
+            // Productos con descuento máximo en 0: nunca llevaron el código, no hay nada que quitar
+            if (takepos_promo_code_excluded($db, $line->fk_product)) continue;
             if ($promoReplaces) {
                 // Una línea que ya no está en el % del código fue cambiada a mano después: se respeta
                 if ((float) $line->remise_percent != $promoDiscount) continue;
@@ -570,6 +595,11 @@ if ($action == "addline") {
 	// a las líneas que ya existían). Sin esto la línea queda por debajo de su base + código, las promos
 	// la toman como descuento manual y no le aplican nada.
 	$promoCodeOnAdd = !empty($_SESSION['takepos_promo_discount']) ? (float) $_SESSION['takepos_promo_discount'] : 0;
+	// Productos con descuento máximo en 0: no llevan el código, entran con su descuento normal
+	if ($promoCodeOnAdd > 0) {
+		include_once DOL_DOCUMENT_ROOT.'/takepos/lib/discounts.lib.php';
+		if (takepos_promo_code_excluded($db, $prod->id)) $promoCodeOnAdd = 0;
+	}
 	// Códigos tipo PROMO40: el % del código sustituye al descuento del producto en vez de sumarse
 	$promoCodeReplaces = ($promoCodeOnAdd > 0 && isset($_SESSION['takepos_promo_mode']) && $_SESSION['takepos_promo_mode'] == 'replace');
 
@@ -1046,14 +1076,16 @@ if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $promoDicActive
 
 			$prod = new Product($db);
 			$prod->fetch($line->fk_product);
-			$base = min(100, takepos_product_base_discount($prod, $customerRemise) + $promoCodeDiscount);
+			// Productos con descuento máximo en 0 no llevan el código
+			$lineCodeDiscount = takepos_promo_code_excluded($db, $line->fk_product) ? 0 : $promoCodeDiscount;
+			$base = min(100, takepos_product_base_discount($prod, $customerRemise) + $lineCodeDiscount);
 
 			// Las líneas con descuento manual cuentan para las categorías pero su descuento se respeta tal cual
 			// (cambiado a mano en el PTV, o puesto por debajo del base, incluido 0%)
 			$manual = !empty($_SESSION['takepos_manual_discount_lines'][$placeid][$line->id])
 				|| takepos_is_manual_discount_below_base($line->remise_percent, $base);
 
-			$promoEntries[] = array('line' => $line, 'base' => $base, 'manual' => $manual);
+			$promoEntries[] = array('line' => $line, 'base' => $base, 'code' => $lineCodeDiscount, 'manual' => $manual);
 		}
 
 		// De la pieza más barata a la más cara; a igual precio, la línea más antigua
@@ -1089,7 +1121,7 @@ if ($placeid > 0 && $invoice->statut == Facture::STATUS_DRAFT && $promoDicActive
 			$line = $entry['line'];
 			$getsPromo = ($promoDicPct > 0 && isset($assignedCats[$line->fk_product]) && $promoLineByProduct[$line->fk_product] == $line->id);
 			// No reducir un descuento base ya mayor que la promo
-			$promoTarget = min(100, max($entry['base'], $promoDicPct + $promoCodeDiscount));
+			$promoTarget = min(100, max($entry['base'], $promoDicPct + $entry['code']));
 
 			if ($getsPromo && $line->qty > 1) {
 				// Separar: 1 pieza se queda con la promo y el resto pasa a una línea nueva sin promo

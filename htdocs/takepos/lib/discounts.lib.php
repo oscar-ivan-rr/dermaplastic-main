@@ -25,6 +25,30 @@ function takepos_product_base_discount($prod, $customerRemise = 0)
 }
 
 /**
+ * ¿El código de promoción NO se le aplica a este producto? Los productos con descuento máximo en 0
+ * (o vacío) no admiten descuento, así que el código no se les suma ni los sustituye.
+ * Los servicios y las líneas libres (sin producto) siguen llevando el código.
+ *
+ * @param DoliDB $db
+ * @param int    $fk_product
+ * @return bool
+ */
+function takepos_promo_code_excluded($db, $fk_product)
+{
+	static $cache = array();
+	$fk_product = (int) $fk_product;
+	if ($fk_product <= 0) return false;
+	if (!isset($cache[$fk_product])) {
+		$cache[$fk_product] = false;
+		$resql = $db->query("SELECT fk_product_type, desc_max FROM ".MAIN_DB_PREFIX."product WHERE rowid = ".$fk_product);
+		if ($resql && ($obj = $db->fetch_object($resql))) {
+			$cache[$fk_product] = ((int) $obj->fk_product_type != 1 && (float) $obj->desc_max == 0);
+		}
+	}
+	return $cache[$fk_product];
+}
+
+/**
  * Códigos de promoción fijos del PTV. Son reutilizables (no viven en llx_takepos_promo_code).
  *  - PROMO01 .. PROMO10: suman 1% .. 10% al descuento que ya trae cada línea.
  *  - PROMO30, PROMO35, PROMO40: ignoran el descuento de las líneas y dejan todo el ticket en ese %.
