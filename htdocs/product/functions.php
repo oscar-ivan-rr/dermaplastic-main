@@ -82,6 +82,70 @@ function sendPackId($id_orden)
 }
 
 /**
+ * Canal ecommerce de un tercero cuyo único endpoint en la plataforma es el de la guía de envío.
+ *
+ * @param string $thirdpartyName Nombre del tercero del pedido
+ * @return string 'liverpool', 'coppel' o '' si el tercero no es de esos canales
+ */
+function getLabelOnlyChannel($thirdpartyName)
+{
+	$channels = array('Liverpool' => 'liverpool', 'COPPEL' => 'coppel');
+	return isset($channels[$thirdpartyName]) ? $channels[$thirdpartyName] : '';
+}
+
+/**
+ * Pide a la plataforma la guía de envío de un pedido Liverpool o Coppel.
+ * Es el único endpoint de esos canales que expone la plataforma al ERP, así que también se usa
+ * para saber si el pedido se puede enviar antes de procesarlo: con 409 el pedido no se debe
+ * enviar y se muestra el message de la plataforma tal cual. No se reintenta.
+ *
+ * @param string $channel 'liverpool' o 'coppel' (ver getLabelOnlyChannel)
+ * @param string $orderId pack_id / ID de la orden en el canal
+ * @return array{ok:bool,blocked:bool,unverified:bool,http_code:int,message:string,body:string}
+ *         ok = 200 con el PDF en body; blocked = 409;
+ *         unverified = no se obtuvo la guía y la plataforma tampoco respondió 404 ni 409, así que no se sabe si el pedido se puede enviar
+ */
+function fetchChannelShippingLabel($channel, $orderId)
+{
+	$url = rtrim(BACKEND_URL, '/').'/api/'.$channel.'/erp/orders/'.urlencode($orderId).'/shipping_label';
+	$apiKey = getenv(strtoupper($channel).'_API_KEY') ?: getenv('VALID_API_KEY_ERP');
+	$ch = curl_init($url);
+	curl_setopt_array($ch, array(
+		CURLOPT_FOLLOWLOCATION => true,
+		CURLOPT_RETURNTRANSFER => true,
+		CURLOPT_CONNECTTIMEOUT => 15,
+		CURLOPT_TIMEOUT => 60,
+		CURLOPT_HTTPHEADER => array(
+			'api-key: '.$apiKey,
+		),
+	));
+	$body = curl_exec($ch);
+	$httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+	$curlError = curl_error($ch);
+	curl_close($ch);
+
+	$ok = ($httpCode === 200 && $body !== false);
+	$message = '';
+	if (!$ok) {
+		$decoded = is_string($body) ? json_decode($body, true) : null;
+		if (is_array($decoded) && !empty($decoded['message'])) {
+			$message = (string) $decoded['message'];
+		} elseif ($body === false) {
+			$message = $curlError;
+		}
+	}
+
+	return array(
+		'ok' => $ok,
+		'blocked' => ($httpCode === 409),
+		'unverified' => (!$ok && !in_array($httpCode, array(404, 409), true)),
+		'http_code' => $httpCode,
+		'message' => $message,
+		'body' => $ok ? $body : '',
+	);
+}
+
+/**
  * Check if an inventory/transfer code is already used in movements or drafts.
  *
  * @param DoliDB $db

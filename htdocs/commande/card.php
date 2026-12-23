@@ -147,32 +147,6 @@ if (empty($reshook))
 
     include DOL_DOCUMENT_ROOT . '/core/actions_lineupdown.inc.php'; // Must be include, not include_once
 
-		function printCoppelShippingLabel($orderId) {
-			$url = BACKEND_URL . "api/coppel/erp/orders/$orderId/shipping_label";
-			//$url = 'https://test-plataforma.sistemadermaglobal.com/' . "api/coppel/erp/orders/$orderId/shipping_label";
-			$headers = [
-				'api-key: ' . COPPEL_API_KEY
-			];
-			$ch = curl_init();
-			curl_setopt($ch, CURLOPT_URL, $url);
-			curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-			curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-			$result = curl_exec($ch);
-			$code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-			header('Content-Type: application/pdf');
-			header('Content-Disposition: attachment; filename="Guia-Coppel-'. $orderId .'.pdf"');
-			header('Content-Length: ' . strlen($result));
-			header('Cache-Control: private, max-age=0, must-revalidate');
-			header('Pragma: public');
-			if ($code === 200) {
-				echo $result;
-			} else {
-				echo "Error {$code}: {$body}";
-			}
-			curl_close($ch);
-		}
-		
 		/**
 		 * Descarga la guía Walmart desde la plataforma.
 		 * Con 200 manda el PDF y termina. Con cualquier otro código no manda nada y regresa el
@@ -254,29 +228,38 @@ if (empty($reshook))
 				'response' => (string) $response,
 			);
 		}
-		function printLiverpoolShippingLabel($orderId) {
-			$url = BACKEND_URL . "api/liverpool/erp/orders/$orderId/shipping_label";
-			$headers = [
-				'api-key: ' . LIVERPOOL_API_KEY
-			];
-			$ch = curl_init();
-			curl_setopt($ch, CURLOPT_URL, $url);
-			curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-			curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-			$result = curl_exec($ch);
-			$code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-			header('Content-Type: application/pdf');
-			header('Content-Disposition: attachment; filename="Guia-Liverpool-'. $orderId .'.pdf"');
-			header('Content-Length: ' . strlen($result));
-			header('Cache-Control: private, max-age=0, must-revalidate');
-			header('Pragma: public');
-			if ($code === 200) {
-				echo $result;
-			} else {
-				echo "Error {$code}: {$body}";
+
+		/**
+		 * Descarga la guía Liverpool o Coppel desde la plataforma.
+		 * Con 200 manda el PDF y termina. Con cualquier otro código no manda nada y regresa el
+		 * mensaje para mostrarlo en la ficha. Con 409 el pedido no se debe enviar y se muestra
+		 * el message de la plataforma tal cual, igual que en Walmart.
+		 * @param string $channel 'liverpool' o 'coppel'
+		 * @param string $orderId pack_id / ID de la orden en el canal
+		 * @return string Mensaje de error
+		 */
+		function printChannelShippingLabel($channel, $orderId) {
+			$channelName = ucfirst($channel);
+			$label = fetchChannelShippingLabel($channel, $orderId);
+
+			if ($label['ok']) {
+				header('Content-Type: application/pdf');
+				header('Content-Disposition: attachment; filename="Guia-'. $channelName .'-'. $orderId .'.pdf"');
+				header('Content-Length: ' . strlen($label['body']));
+				header('Cache-Control: private, max-age=0, must-revalidate');
+				header('Pragma: public');
+				echo $label['body'];
+				exit;
 			}
-			curl_close($ch);
+
+			if ($label['blocked']) {
+				return $label['message'] !== '' ? $label['message'] : $channelName." no permite enviar este pedido (HTTP 409).";
+			}
+			$error = "No se pudo obtener la guía {$channelName} (HTTP {$label['http_code']})";
+			if ($label['message'] !== '') {
+				$error .= ': '.$label['message'];
+			}
+			return $error;
 		}
     // Action clone object
     if ($action == 'confirm_clone' && $confirm == 'yes' && $usercancreate) {
@@ -309,9 +292,13 @@ if (empty($reshook))
 		}
 	}
 	elseif ($action == 'print_label_coppel') {
-		printCoppelShippingLabel($object->pack_id);
+		// Solo regresa si no hubo guía (con guía manda el PDF y termina)
+		setEventMessages(printChannelShippingLabel('coppel', $object->pack_id), null, 'errors');
+		$action = '';
 	}elseif($action == 'print_label_liverpool') {
-		printLiverpoolShippingLabel($object->pack_id);
+		// Solo regresa si no hubo guía (con guía manda el PDF y termina)
+		setEventMessages(printChannelShippingLabel('liverpool', $object->pack_id), null, 'errors');
+		$action = '';
 	}else if($action == 'print_label_walmart') {
 		// Solo regresa si no hubo guía (con guía manda el PDF y termina)
 		setEventMessages(printWalmartShippingLabel($object->pack_id), null, 'errors');
@@ -1445,8 +1432,19 @@ if (empty($reshook))
 			$notify = notifyWalmartShipping($object->pack_id);
 		}
 
+		// Pedidos Liverpool y Coppel: la plataforma solo expone la guía, así que se le pregunta por ella ANTES de cerrar
+		// el pedido. Con 409 el pedido no se marca como enviado y se muestra el message tal cual. No se reintenta.
+		$labelChannel = getLabelOnlyChannel($thirdpartyName);
+		$channelLabel = null;
+		if ($labelChannel !== '' && !empty($object->pack_id)) {
+			$channelLabel = fetchChannelShippingLabel($labelChannel, $object->pack_id);
+		}
+
 		if ($notify !== null && $notify['blocked']) {
 			setEventMessages($notify['message'] !== '' ? $notify['message'] : "Walmart no permite enviar este pedido (HTTP 409).", null, 'errors');
+			$result = 0;
+		} elseif ($channelLabel !== null && $channelLabel['blocked']) {
+			setEventMessages($channelLabel['message'] !== '' ? $channelLabel['message'] : ucfirst($labelChannel)." no permite enviar este pedido (HTTP 409).", null, 'errors');
 			$result = 0;
 		} else {
 			$result = $object->cloture($user);
@@ -1459,6 +1457,13 @@ if (empty($reshook))
 		}
 
 		if($result1 == 0 && $result > 0 ){
+			if ($channelLabel !== null && $channelLabel['unverified']) {
+				$msg = "No se pudo verificar en la plataforma si el pedido ".ucfirst($labelChannel)." se puede enviar (HTTP ".$channelLabel['http_code'].")";
+				if ($channelLabel['message'] !== '') {
+					$msg .= ': '.$channelLabel['message'];
+				}
+				setEventMessages($msg, null, 'warnings');
+			}
 			if ($notify !== null) {
 				if ($notify['ok']) {
 					setEventMessages("Pedido clasificado como enviado. Notificación Walmart confirmada.", null);

@@ -475,9 +475,32 @@ if (empty($reshook))
 			}
 		}
 
+		// Liverpool and Coppel: the platform only exposes the shipping label, so it is requested before committing.
+		// With 409 the shipment is rolled back and the platform message is shown as is. No automatic retry.
+		$labelChannel = (!empty($createEcommerceInvoice) && !empty($object->thirdparty->name)) ? getLabelOnlyChannel($object->thirdparty->name) : '';
+		$channelLabel = null;
+		if (!$error && $labelChannel !== '') {
+			$channelOrder = new Commande($db);
+			if (!empty($object->origin_id) && $channelOrder->fetch($object->origin_id) > 0 && !empty($channelOrder->pack_id)) {
+				$channelLabel = fetchChannelShippingLabel($labelChannel, $channelOrder->pack_id);
+				if ($channelLabel['blocked']) {
+					setEventMessages($channelLabel['message'] !== '' ? $channelLabel['message'] : ucfirst($labelChannel).' no permite enviar este pedido (HTTP 409).', null, 'errors');
+					$error++;
+				}
+			}
+		}
+
 		if (!$error) {
 			$db->commit();
 			setEventMessages('Envio registrado con éxito.', '');
+
+			if ($channelLabel !== null && $channelLabel['unverified']) {
+				$msg = 'El envío fue creado, pero no se pudo verificar en la plataforma si el pedido '.ucfirst($labelChannel).' se puede enviar (HTTP '.$channelLabel['http_code'].')';
+				if ($channelLabel['message'] !== '') {
+					$msg .= ': '.$channelLabel['message'];
+				}
+				setEventMessages($msg, null, 'warnings');
+			}
 
 			if ($walmartNotify !== null) {
 				if ($walmartNotify['ok']) {
